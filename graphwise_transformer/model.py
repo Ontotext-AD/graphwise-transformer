@@ -12,6 +12,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from .request_context import (
+    NO_REQUEST_ID,
+    configure_logging,
+    join_request_ids,
+    request_id_var,
+)
+
 try:
     import torch
 except Exception:  # pragma: no cover - import error is surfaced when loading a worker
@@ -36,10 +43,13 @@ class Embedding:
 
 @dataclass(frozen=True)
 class _WorkItem:
+    # Internal key that routes the worker's result back to the caller.
     request_id: str
     embedding_type: str
     texts: tuple[str, ...]
     char_offsets: tuple[tuple[int, int], ...] | None
+    # The client's x-request-id, for the worker's log lines.
+    trace_id: str = NO_REQUEST_ID
 
 
 @dataclass(frozen=True)
@@ -437,6 +447,9 @@ def _worker_main(
     ready_queue,
 ) -> None:
     try:
+        # A spawned process starts with no logging setup. Warnings and errors
+        # only, as before.
+        configure_logging(logging.WARNING)
         model, resolved_precision, attention = _load_sentence_transformer(
             model_name, device, precision, flash_attention
         )
@@ -541,6 +554,9 @@ def _worker_main(
             batch.append((nxt, nxt_ids))
             all_lengths = prospective_lengths
             input_count = prospective_inputs
+
+        # Log lines about this microbatch name the requests in it.
+        request_id_var.set(join_request_ids(item.trace_id for item, _ids in batch))
 
         flat_texts: list[str] = []
         slices: list[tuple[_WorkItem, int, int, list[list[int]]]] = []
@@ -800,6 +816,7 @@ class EmbeddingModel:
             embedding_type=embedding_type.value,
             texts=tuple(texts),
             char_offsets=tuple(char_offsets) if char_offsets is not None else None,
+            trace_id=request_id_var.get(),
         )
         try:
             self._input_queue.put(item, timeout=self._request_timeout_seconds)
