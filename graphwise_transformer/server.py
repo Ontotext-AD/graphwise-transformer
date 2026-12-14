@@ -14,6 +14,12 @@ from .model import EmbeddingType
 from .proto import transformer_pb2 as pb  # type: ignore
 from .proto import transformer_pb2_grpc as pbg  # type: ignore
 from .registry import ModelRegistry
+from .request_context import (
+    REQUEST_ID_METADATA_KEY,
+    configure_logging,
+    request_id_from_metadata,
+    request_id_var,
+)
 
 
 # ----------------------------
@@ -192,13 +198,46 @@ class AuthServerInterceptor(grpc.ServerInterceptor):
         return continuation(handler_call_details)
 
 
+class RequestIdInterceptor(grpc.ServerInterceptor):
+    """Binds the caller's ``x-request-id`` (or a generated one) to the RPC.
+
+    The ID is set while the handler runs, so its log lines carry it, and it is
+    sent back as trailing metadata, which also reaches the client on errors.
+    """
+
+    def intercept_service(self, continuation, handler_call_details):
+        request_id = request_id_from_metadata(handler_call_details.invocation_metadata)
+        handler = continuation(handler_call_details)
+        # Every RPC in transformer.proto is unary-unary.
+        if handler is None or handler.unary_unary is None:
+            return handler
+        behavior = handler.unary_unary
+
+        # intercept_service runs on another thread than the handler, so the
+        # ID is set in the handler's own thread.
+        def wrapped(request, context):
+            token = request_id_var.set(request_id)
+            try:
+                context.set_trailing_metadata(((REQUEST_ID_METADATA_KEY, request_id),))
+                return behavior(request, context)
+            finally:
+                request_id_var.reset(token)
+
+        return grpc.unary_unary_rpc_method_handler(
+            wrapped,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+        )
+
+
 # ----------------------------
 # Server Setup & Lifecycle
 # ----------------------------
 
 
 def _build_server(max_workers: int, secret: str | None = None) -> grpc.Server:
-    interceptors = []
+    # First, so that calls the auth check rejects get a request ID too.
+    interceptors: list[grpc.ServerInterceptor] = [RequestIdInterceptor()]
     if secret:
         interceptors.append(AuthServerInterceptor(secret))
         logging.info("Security enabled")
@@ -207,7 +246,7 @@ def _build_server(max_workers: int, secret: str | None = None) -> grpc.Server:
 
     return grpc.server(
         futures.ThreadPoolExecutor(max_workers=max_workers),
-        interceptors=interceptors if interceptors else None,
+        interceptors=interceptors,
     )
 
 
@@ -302,7 +341,7 @@ def serve(config: AppConfig | None = None) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     try:
         serve()
     except KeyboardInterrupt:

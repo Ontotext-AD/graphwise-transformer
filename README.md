@@ -97,6 +97,16 @@ The serving settings can also be overridden individually:
 
 GPU worker count is intentionally not a configuration option. It is derived from the CUDA devices visible to the container.
 
+### Logging and request IDs
+
+The server logs to stderr with ISO 8601 UTC timestamps and the request ID:
+
+```
+2026-12-03T10:15:42.123Z INFO [req-42] root: EmbedSentence: batch=2 took 35.2ms
+```
+
+Clients can send the request ID as `x-request-id` gRPC metadata. A missing or malformed ID (allowed: up to 128 letters, digits, `.`, `_`, `:` or `-`) is replaced with a random UUID. The ID is returned in the trailing response metadata, on errors too. Lines logged outside a request show `-`. Model worker lines about a microbatch list the request IDs in it (the first 8, then `+N more`).
+
 ### Precision
 
 `precision=auto` uses:
